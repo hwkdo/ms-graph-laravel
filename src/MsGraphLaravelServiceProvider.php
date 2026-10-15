@@ -38,7 +38,6 @@ use Hwkdo\MsGraphLaravel\Services\OutOfOfficeTemplateService;
 use Hwkdo\MsGraphLaravel\Services\ShareService;
 use Hwkdo\MsGraphLaravel\Services\UserService;
 use Hwkdo\MsGraphLaravel\Stores\EloquentMicrosoftDelegatedTokenStore;
-use Illuminate\Console\Scheduling\Schedule;
 use Spatie\LaravelPackageTools\Package;
 use Spatie\LaravelPackageTools\PackageServiceProvider;
 
@@ -61,9 +60,6 @@ class MsGraphLaravelServiceProvider extends PackageServiceProvider
     {
         parent::boot();
         $this->loadRoutesFrom(__DIR__.'/../routes/api.php');
-        $this->app->resolving(Schedule::class, function (): void {
-            require __DIR__.'/../routes/console.php';
-        });
         $this->loadRoutesFrom(__DIR__.'/../routes/api.php');
     }
 

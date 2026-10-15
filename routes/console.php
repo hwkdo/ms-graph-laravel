@@ -1,7 +1,5 @@
 <?php
 
-use Illuminate\Support\Facades\Schedule;
+declare(strict_types=1);
 
-Schedule::command('ms-graph-laravel:check-subscriptions')->everyFourHours();
-
-Schedule::job(\Hwkdo\MsGraphLaravel\Jobs\SyncOutOfOfficeStatusJob::class)->everyFiveMinutes();
+// Schedules werden über ProvidesBackgroundActivitiesInterface registriert.
