@@ -19,7 +19,7 @@ interface MsGraphOneNoteServiceInterface
     public function listSections(Authenticatable $actor, string $sectionsUrl, string $sectionGroupsUrl, string $webUrl = ''): array;
 
     /**
-     * @return array{requestUrl: string, pages: list<array{id: string, title: string, contentUrl: string}>}
+     * @return array{requestUrl: string, pages: list<array{id: string, title: string, contentUrl: string, lastModifiedAt?: ?string}>}
      */
     public function listPages(Authenticatable $actor, string $pagesUrl, string $notebookWebUrl = '', string $fallbackOwnerId = ''): array;
 

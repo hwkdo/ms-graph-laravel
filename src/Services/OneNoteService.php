@@ -297,6 +297,10 @@ class OneNoteService implements MsGraphOneNoteServiceInterface
             $page++;
         }
 
+        if ($next !== '') {
+            throw new OneNoteGraphRequestException($next, 'Die OneNote-Liste ist unvollständig.');
+        }
+
         return $items;
     }
 
@@ -425,7 +429,7 @@ class OneNoteService implements MsGraphOneNoteServiceInterface
 
     /**
      * @param  iterable<int, object>  $items
-     * @return list<array{id: string, title: string, contentUrl: string}>
+     * @return list<array{id: string, title: string, contentUrl: string, lastModifiedAt: ?string}>
      */
     private function mapPages(iterable $items, string $pagesRequestUrl): array
     {
@@ -443,10 +447,12 @@ class OneNoteService implements MsGraphOneNoteServiceInterface
             }
 
             $title = trim((string) $page->getTitle());
+            $modified = $page->getLastModifiedDateTime();
             $pages[] = [
                 'id' => $id,
                 'title' => $title !== '' ? $title : 'Ohne Titel',
                 'contentUrl' => $contentUrl,
+                'lastModifiedAt' => $modified instanceof \DateTimeInterface ? $modified->format(DATE_ATOM) : null,
             ];
         }
 
