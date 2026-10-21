@@ -49,3 +49,10 @@ it('holt den seiteninhalt über die flache pages-adresse', function (): void {
             $flat,
         ))->toBe($flat);
 });
+
+it('setzt die seitengröße nur einmal', function (): void {
+    $url = 'https://graph.microsoft.com/v1.0/users/owner/onenote/sections/sec-1/pages';
+
+    expect(OnenoteGraphUrl::withPageSize($url))->toBe($url.'?$top=100')
+        ->and(OnenoteGraphUrl::withPageSize($url.'?$top=20'))->toBe($url.'?$top=20');
+});

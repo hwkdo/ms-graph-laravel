@@ -4,22 +4,27 @@ declare(strict_types=1);
 
 namespace Hwkdo\MsGraphLaravel\Services;
 
-use Hwkdo\MsGraphLaravel\Exceptions\OneNoteGraphRequestException;
 use Hwkdo\MsGraphLaravel\Authentication\OnenoteAccountAuthenticationProvider;
+use Hwkdo\MsGraphLaravel\Exceptions\OneNoteGraphRequestException;
 use Hwkdo\MsGraphLaravel\Interfaces\MsGraphOneNoteServiceInterface;
 use Hwkdo\MsGraphLaravel\Interfaces\OnenoteDelegatedTokenInterface;
 use Hwkdo\MsGraphLaravel\Support\GraphExceptionMessage;
+use Hwkdo\MsGraphLaravel\Support\OnenoteGraphPacer;
 use Hwkdo\MsGraphLaravel\Support\OnenoteGraphUrl;
+use Hwkdo\MsGraphLaravel\Support\OnenotePageMapper;
 use Illuminate\Contracts\Auth\Authenticatable;
 use InvalidArgumentException;
+use Microsoft\Graph\BatchRequestBuilder;
+use Microsoft\Graph\Core\Requests\BatchRequestContent;
+use Microsoft\Graph\Core\Requests\BatchRequestItem;
 use Microsoft\Graph\Generated\Groups\Item\Onenote\OnenoteRequestBuilder as GroupOnenoteRequestBuilder;
 use Microsoft\Graph\Generated\Models\CopyNotebookModel;
 use Microsoft\Graph\Generated\Models\Notebook;
-use Microsoft\Graph\Generated\Users\Item\Onenote\Notebooks\GetNotebookFromWebUrl\GetNotebookFromWebUrlPostRequestBody;
 use Microsoft\Graph\Generated\Models\ODataErrors\ODataError;
 use Microsoft\Graph\Generated\Models\OnenotePageCollectionResponse;
 use Microsoft\Graph\Generated\Models\OnenoteSectionCollectionResponse;
 use Microsoft\Graph\Generated\Models\SectionGroupCollectionResponse;
+use Microsoft\Graph\Generated\Users\Item\Onenote\Notebooks\GetNotebookFromWebUrl\GetNotebookFromWebUrlPostRequestBody;
 use Microsoft\Graph\Generated\Users\Item\Onenote\OnenoteRequestBuilder as UserOnenoteRequestBuilder;
 use Microsoft\Graph\GraphServiceClient;
 use Microsoft\Kiota\Abstractions\HttpMethod;
@@ -31,6 +36,7 @@ class OneNoteService implements MsGraphOneNoteServiceInterface
 {
     public function __construct(
         private OnenoteDelegatedTokenInterface $onenoteTokens,
+        private ?OnenoteGraphPacer $pacer = null,
     ) {}
 
     /**
@@ -87,7 +93,7 @@ class OneNoteService implements MsGraphOneNoteServiceInterface
             try {
                 return [
                     'requestUrl' => $candidate,
-                    'pages' => $this->mapPages($this->collection($actor, $candidate, OnenotePageCollectionResponse::class), $candidate),
+                    'pages' => $this->mapPages($this->collection($actor, OnenoteGraphUrl::withPageSize($candidate), OnenotePageCollectionResponse::class), $candidate),
                 ];
             } catch (OneNoteGraphRequestException $exception) {
                 $lastException = $exception;
@@ -109,12 +115,105 @@ class OneNoteService implements MsGraphOneNoteServiceInterface
         throw new InvalidArgumentException('Für diesen Abschnitt hat Graph keine Seitenadresse geliefert.');
     }
 
+    /**
+     * @param  list<string>  $pagesUrls
+     * @return array{
+     *     pages: array<string, array{requestUrl: string, pages: list<array{id: string, title: string, contentUrl: string, lastModifiedAt: ?string}>}>,
+     *     failures: array<string, string>,
+     *     batches: int
+     * }
+     */
+    public function listPagesBatch(Authenticatable $actor, array $pagesUrls, string $fallbackOwnerId = ''): array
+    {
+        /** @var array<string, array{next: string, candidates: list<string>, candidateIndex: int, pages: list<array{id: string, title: string, contentUrl: string, lastModifiedAt: ?string}>, requestUrl: string, attempts: int}> $pending */
+        $pending = [];
+
+        foreach ($pagesUrls as $pagesUrl) {
+            if (! is_string($pagesUrl) || trim($pagesUrl) === '') {
+                continue;
+            }
+
+            $candidates = OnenoteGraphUrl::pageListCandidates($pagesUrl, null, $fallbackOwnerId);
+            if ($candidates === []) {
+                continue;
+            }
+
+            $pending[$pagesUrl] = [
+                'next' => OnenoteGraphUrl::withPageSize($candidates[0]),
+                'candidates' => $candidates,
+                'candidateIndex' => 0,
+                'pages' => [],
+                'requestUrl' => $candidates[0],
+                'attempts' => 0,
+            ];
+        }
+
+        $pages = [];
+        $failures = [];
+        $batches = 0;
+
+        while ($pending !== []) {
+            $chunkKeys = array_slice(array_keys($pending), 0, $this->pacer()->batchSize());
+            $chunk = [];
+            foreach ($chunkKeys as $key) {
+                $chunk[$key] = $pending[$key];
+            }
+
+            if ($batches > 0) {
+                $this->pacer()->pauseBetweenBatches();
+            }
+            $batches++;
+
+            try {
+                $responses = $this->executePageBatch($chunk);
+            } catch (OneNoteGraphRequestException $exception) {
+                throw $exception;
+            } catch (Throwable $exception) {
+                if (! $this->pacer()->isRateLimit($exception)) {
+                    throw new OneNoteGraphRequestException(
+                        (string) ($chunkKeys[0] ?? ''),
+                        GraphExceptionMessage::resolve($exception, 'OneNote-Abruf fehlgeschlagen.'),
+                        $exception,
+                    );
+                }
+
+                $this->retryRateLimitedChunk($chunk, $pending, $failures, $exception);
+
+                continue;
+            }
+
+            foreach ($chunk as $originalUrl => $state) {
+                $this->applyPageBatchResponse(
+                    $originalUrl,
+                    $state,
+                    $responses[$originalUrl] ?? [
+                        'status' => 0,
+                        'json' => [],
+                        'headers' => [],
+                        'message' => 'Keine Antwort von Graph.',
+                    ],
+                    $pending,
+                    $pages,
+                    $failures,
+                );
+            }
+        }
+
+        return [
+            'pages' => $pages,
+            'failures' => $failures,
+            'batches' => $batches,
+        ];
+    }
+
     public function getPageHtml(Authenticatable $actor, string $contentUrl): string
     {
         $request = $this->graphRequest($contentUrl);
-        $stream = $this->graph()->getRequestAdapter()->sendPrimitiveAsync($request, StreamInterface::class, [
-            'XXX' => [ODataError::class, 'createFromDiscriminatorValue'],
-        ])->wait();
+        $stream = $this->attempt(function () use ($request): mixed {
+            return $this->graph()->getRequestAdapter()->sendPrimitiveAsync($request, StreamInterface::class, [
+                'XXX' => [ODataError::class, 'createFromDiscriminatorValue'],
+            ])->wait();
+        }, $contentUrl);
 
         if (! $stream instanceof StreamInterface) {
             return '';
@@ -272,22 +371,18 @@ class OneNoteService implements MsGraphOneNoteServiceInterface
         $next = $url;
         $page = 0;
 
-        while ($next !== '' && $page < 20) {
-            try {
-                $response = $this->graph()->getRequestAdapter()->sendAsync(
+        while ($next !== '' && $page < 100) {
+            if ($page > 0) {
+                $this->pacer()->pauseBetweenPages();
+            }
+
+            $response = $this->attempt(function () use ($next, $responseClass): mixed {
+                return $this->graph()->getRequestAdapter()->sendAsync(
                     $this->graphRequest($next),
                     [$responseClass, 'createFromDiscriminatorValue'],
                     ['XXX' => [ODataError::class, 'createFromDiscriminatorValue']],
                 )->wait();
-            } catch (InvalidArgumentException $exception) {
-                throw $exception;
-            } catch (Throwable $exception) {
-                throw new OneNoteGraphRequestException(
-                    $next,
-                    GraphExceptionMessage::resolve($exception, 'OneNote-Abruf fehlgeschlagen.'),
-                    $exception,
-                );
-            }
+            }, $next);
 
             foreach ($response?->getValue() ?? [] as $item) {
                 $items[] = $item;
@@ -302,6 +397,247 @@ class OneNoteService implements MsGraphOneNoteServiceInterface
         }
 
         return $items;
+    }
+
+    /**
+     * @param  array<string, array{next: string, candidates: list<string>, candidateIndex: int, pages: list<array{id: string, title: string, contentUrl: string, lastModifiedAt: ?string}>, requestUrl: string, attempts: int}>  $chunk
+     * @return array<string, array{status: int, json: array<string, mixed>, headers: array<string, mixed>, message: string}>
+     */
+    private function executePageBatch(array $chunk): array
+    {
+        $items = [];
+        $originalUrls = [];
+        $graph = $this->graph();
+
+        foreach ($chunk as $originalUrl => $state) {
+            $item = new BatchRequestItem($this->graphRequest($state['next']), (string) count($items));
+            $originalUrls[$item->getId()] = $originalUrl;
+            $items[] = $item;
+        }
+
+        $content = new BatchRequestContent($items);
+        $batchResponse = (new BatchRequestBuilder($graph->getRequestAdapter()))
+            ->postAsync($content)
+            ->wait();
+
+        if ($batchResponse === null) {
+            throw new OneNoteGraphRequestException(
+                (string) array_key_first($chunk),
+                'Keine Antwort von Graph.',
+            );
+        }
+
+        $parsed = [];
+        foreach ($content->getRequests() as $request) {
+            $originalUrl = $originalUrls[$request->getId()] ?? null;
+            if (! is_string($originalUrl)) {
+                continue;
+            }
+
+            try {
+                $item = $batchResponse->getResponse($request->getId());
+            } catch (Throwable) {
+                $parsed[$originalUrl] = [
+                    'status' => 0,
+                    'json' => [],
+                    'headers' => [],
+                    'message' => 'Keine Antwort von Graph.',
+                ];
+
+                continue;
+            }
+
+            $raw = $item->getBody()?->getContents() ?? '';
+            $json = json_decode($raw, true);
+            if (! is_array($json) && $raw !== '') {
+                $decoded = base64_decode($raw, true);
+                if (is_string($decoded)) {
+                    $json = json_decode($decoded, true);
+                }
+            }
+
+            $payload = is_array($json) ? $json : [];
+            $status = (int) $item->getStatusCode();
+            $parsed[$originalUrl] = [
+                'status' => $status,
+                'json' => $payload,
+                'headers' => $item->getHeaders() ?? [],
+                'message' => $status >= 400 ? $this->odataMessage($payload, $raw) : '',
+            ];
+        }
+
+        return $parsed;
+    }
+
+    /**
+     * @param  array{next: string, candidates: list<string>, candidateIndex: int, pages: list<array{id: string, title: string, contentUrl: string, lastModifiedAt: ?string}>, requestUrl: string, attempts: int}  $state
+     * @param  array{status: int, json: array<string, mixed>, headers: array<string, mixed>, message: string}  $response
+     * @param  array<string, array{next: string, candidates: list<string>, candidateIndex: int, pages: list<array{id: string, title: string, contentUrl: string, lastModifiedAt: ?string}>, requestUrl: string, attempts: int}>  $pending
+     * @param  array<string, array{requestUrl: string, pages: list<array{id: string, title: string, contentUrl: string, lastModifiedAt: ?string}>}>  $pages
+     * @param  array<string, string>  $failures
+     */
+    private function applyPageBatchResponse(
+        string $originalUrl,
+        array $state,
+        array $response,
+        array &$pending,
+        array &$pages,
+        array &$failures,
+    ): void {
+        $status = $response['status'];
+        $message = $response['message'];
+
+        if ($status === 401 || $this->isAuthenticationMessage($message)) {
+            throw new OneNoteGraphRequestException(
+                $state['next'],
+                $message !== '' ? $message : 'InvalidAuthenticationToken',
+            );
+        }
+
+        if ($status === 429 || $this->pacer()->isRateLimitMessage($message)) {
+            $state['attempts']++;
+            if ($state['attempts'] >= 5) {
+                unset($pending[$originalUrl]);
+                $failures[$originalUrl] = 'Graph-Rate-Limit. Der Abschnitt wird beim nächsten Lauf erneut gelesen.';
+
+                return;
+            }
+
+            $pending[$originalUrl] = $state;
+            $this->pacer()->pauseForRetryHeaders($response['headers'], $state['attempts']);
+
+            return;
+        }
+
+        if ($status >= 200 && $status < 300) {
+            $value = $response['json']['value'] ?? [];
+            $state['pages'] = array_merge(
+                $state['pages'],
+                OnenotePageMapper::fromPayloadList(is_array($value) ? $value : [], $state['next']),
+            );
+            $state['attempts'] = 0;
+            $next = trim((string) ($response['json']['@odata.nextLink'] ?? ''));
+            if ($next !== '') {
+                $state['next'] = $next;
+                $pending[$originalUrl] = $state;
+
+                return;
+            }
+
+            unset($pending[$originalUrl]);
+            $pages[$originalUrl] = [
+                'requestUrl' => $state['requestUrl'],
+                'pages' => $state['pages'],
+            ];
+
+            return;
+        }
+
+        if ($state['pages'] === [] && $this->isRetriableMessage($message) && isset($state['candidates'][$state['candidateIndex'] + 1])) {
+            $state['candidateIndex']++;
+            $candidate = $state['candidates'][$state['candidateIndex']];
+            $state['next'] = OnenoteGraphUrl::withPageSize($candidate);
+            $state['requestUrl'] = $candidate;
+            $pending[$originalUrl] = $state;
+
+            return;
+        }
+
+        unset($pending[$originalUrl]);
+        $failures[$originalUrl] = $message !== '' ? $message : 'Seiten konnten nicht gelesen werden.';
+    }
+
+    /**
+     * @param  array<string, array{next: string, candidates: list<string>, candidateIndex: int, pages: list<array{id: string, title: string, contentUrl: string, lastModifiedAt: ?string}>, requestUrl: string, attempts: int}>  $chunk
+     * @param  array<string, array{next: string, candidates: list<string>, candidateIndex: int, pages: list<array{id: string, title: string, contentUrl: string, lastModifiedAt: ?string}>, requestUrl: string, attempts: int}>  $pending
+     * @param  array<string, string>  $failures
+     */
+    private function retryRateLimitedChunk(array $chunk, array &$pending, array &$failures, Throwable $exception): void
+    {
+        $retry = false;
+
+        foreach ($chunk as $originalUrl => $state) {
+            $state['attempts']++;
+            if ($state['attempts'] >= 5) {
+                unset($pending[$originalUrl]);
+                $failures[$originalUrl] = 'Graph-Rate-Limit. Der Abschnitt wird beim nächsten Lauf erneut gelesen.';
+
+                continue;
+            }
+
+            $pending[$originalUrl] = $state;
+            $retry = true;
+        }
+
+        if ($retry) {
+            $this->pacer()->pauseForRetry($exception, 1);
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     */
+    private function odataMessage(array $payload, string $fallback): string
+    {
+        $error = $payload['error'] ?? null;
+        if (! is_array($error)) {
+            return $fallback !== '' ? $fallback : 'OneNote-Abruf fehlgeschlagen.';
+        }
+
+        $code = is_string($error['code'] ?? null) ? $error['code'] : '';
+        $message = is_string($error['message'] ?? null) ? $error['message'] : '';
+        $text = trim($code !== '' && $message !== '' ? "[{$code}] {$message}" : $code.$message);
+
+        return $text !== '' ? $text : ($fallback !== '' ? $fallback : 'OneNote-Abruf fehlgeschlagen.');
+    }
+
+    private function isAuthenticationMessage(string $message): bool
+    {
+        return str_contains($message, 'InvalidAuthenticationToken')
+            || str_contains($message, 'Lifetime validation failed');
+    }
+
+    private function isRetriableMessage(string $message): bool
+    {
+        return str_contains($message, '40007')
+            || str_contains($message, '20102')
+            || str_contains($message, 'UnknownError')
+            || str_contains($message, 'No HTTP resource was found');
+    }
+
+    /**
+     * @param  callable(): mixed  $callback
+     */
+    private function attempt(callable $callback, string $url): mixed
+    {
+        $attempt = 0;
+
+        while (true) {
+            $attempt++;
+
+            try {
+                return $callback();
+            } catch (InvalidArgumentException $exception) {
+                throw $exception;
+            } catch (Throwable $exception) {
+                if ($attempt < 5 && $this->pacer()->isRateLimit($exception)) {
+                    $this->pacer()->pauseForRetry($exception, $attempt);
+
+                    continue;
+                }
+
+                throw new OneNoteGraphRequestException(
+                    $url,
+                    GraphExceptionMessage::resolve($exception, 'OneNote-Abruf fehlgeschlagen.'),
+                    $exception,
+                );
+            }
+        }
+    }
+
+    private function pacer(): OnenoteGraphPacer
+    {
+        return $this->pacer ??= new OnenoteGraphPacer;
     }
 
     private function graphRequest(string $url): RequestInformation
@@ -447,12 +783,11 @@ class OneNoteService implements MsGraphOneNoteServiceInterface
             }
 
             $title = trim((string) $page->getTitle());
-            $modified = $page->getLastModifiedDateTime();
             $pages[] = [
                 'id' => $id,
                 'title' => $title !== '' ? $title : 'Ohne Titel',
                 'contentUrl' => $contentUrl,
-                'lastModifiedAt' => $modified instanceof \DateTimeInterface ? $modified->format(DATE_ATOM) : null,
+                'lastModifiedAt' => OnenotePageMapper::modifiedAt($page->getLastModifiedDateTime()),
             ];
         }
 

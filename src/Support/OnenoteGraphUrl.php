@@ -11,6 +11,17 @@ class OnenoteGraphUrl
         return self::canonicalSectionPagesUrl(trim($fallbackPagesUrl));
     }
 
+    public static function withPageSize(string $url, int $top = 100): string
+    {
+        if (preg_match('/(?:\$|%24)top=/i', $url) === 1) {
+            return $url;
+        }
+
+        $separator = str_contains($url, '?') ? '&' : '?';
+
+        return $url.$separator.'$top='.max(1, min(100, $top));
+    }
+
     public static function canonicalSectionPagesUrl(string $pagesUrl): string
     {
         $canonical = preg_replace(
