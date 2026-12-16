@@ -29,6 +29,14 @@ interface MsGraphOneDriveServiceInterface
 
     public function uploadItemToUserDrive($upn, $filename, $path_to_file, $subdir = null);
 
+    public function ensureFolder(string $upn, string $name, string $parentId = 'root'): string;
+
+    public function uploadToFolder(string $upn, string $folderId, string $filename, string $localPath): string;
+
+    public function invite(string $upn, string $itemId, string $recipient): string;
+
+    public function revoke(string $upn, string $itemId, string $permissionId): void;
+
     public function updateLink($upn, $item_id, $perm_id, $data);
 
     public function createLink($upn, $item_id, $type, $scope, $password = null, $expirationDateTime = null);

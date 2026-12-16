@@ -11,19 +11,27 @@ use Hwkdo\MsGraphLaravel\Client;
 use Hwkdo\MsGraphLaravel\Interfaces\MsGraphOneDriveServiceInterface;
 use Hwkdo\MsGraphLaravel\Support\OnedriveFilename;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
+use InvalidArgumentException;
 use Microsoft\Graph\BatchRequestBuilder;
 use Microsoft\Graph\Core\Requests\BatchRequestContent;
 use Microsoft\Graph\Core\Requests\BatchRequestItem;
 use Microsoft\Graph\Generated\Drives\Item\Items\Item\Checkin\CheckinPostRequestBody;
 use Microsoft\Graph\Generated\Drives\Item\Items\Item\Children\ChildrenRequestBuilderGetQueryParameters;
 use Microsoft\Graph\Generated\Drives\Item\Items\Item\Children\ChildrenRequestBuilderGetRequestConfiguration;
+use Microsoft\Graph\Generated\Drives\Item\Items\Item\Content\ContentRequestBuilder;
 use Microsoft\Graph\Generated\Drives\Item\Items\Item\CreateLink\CreateLinkPostRequestBody;
+use Microsoft\Graph\Generated\Drives\Item\Items\Item\DriveItemItemRequestBuilder;
+use Microsoft\Graph\Generated\Drives\Item\Items\Item\Invite\InvitePostRequestBody;
 use Microsoft\Graph\Generated\Models\Drive;
 use Microsoft\Graph\Generated\Models\DriveItem;
 use Microsoft\Graph\Generated\Models\DriveItemCollectionResponse;
+use Microsoft\Graph\Generated\Models\DriveRecipient;
 use Microsoft\Graph\Generated\Models\Folder;
 use Microsoft\Graph\Generated\Models\Permission;
 use Microsoft\Graph\GraphServiceClient;
+use Microsoft\Kiota\Abstractions\ApiException;
+use RuntimeException;
 use Throwable;
 
 class OneDriveService implements MsGraphOneDriveServiceInterface
@@ -236,6 +244,128 @@ class OneDriveService implements MsGraphOneDriveServiceInterface
             ->content()
             ->put($stream)
             ->wait();
+    }
+
+    /**
+     * Exakter Pfad statt paginierter Children-Liste; auch parallele Aufrufe
+     * liefern dieselbe Ordner-ID und legen keine umbenannten Kopien an.
+     */
+    public function ensureFolder(string $upn, string $name, string $parentId = 'root'): string
+    {
+        $driveId = $this->driveIdForUser($upn);
+        $lookup = new DriveItemItemRequestBuilder(
+            $this->childUrl($driveId, $parentId, $name),
+            $this->graph->getRequestAdapter(),
+        );
+
+        try {
+            $item = $lookup->get()->wait();
+        } catch (ApiException $e) {
+            if ($e->getResponseStatusCode() !== 404) {
+                throw $e;
+            }
+
+            $folder = new DriveItem;
+            $folder->setName($name);
+            $folder->setFolder(new Folder);
+            $folder->setAdditionalData(['@microsoft.graph.conflictBehavior' => 'fail']);
+
+            try {
+                $item = $this->graph->drives()->byDriveId($driveId)->items()
+                    ->byDriveItemId($parentId)->children()->post($folder)->wait();
+            } catch (ApiException $conflict) {
+                if ($conflict->getResponseStatusCode() !== 409) {
+                    throw $conflict;
+                }
+
+                $item = $lookup->get()->wait();
+            }
+        }
+
+        if (! $item?->getFolder() || ! $item->getId() || $item->getRemoteItem() !== null) {
+            throw new RuntimeException('OneDrive hat keinen lokalen Ordner mit ID zurückgegeben.');
+        }
+
+        return $item->getId();
+    }
+
+    public function uploadToFolder(string $upn, string $folderId, string $filename, string $localPath): string
+    {
+        $url = $this->childUrl($this->driveIdForUser($upn), $folderId, $filename).':/content';
+        $content = new ContentRequestBuilder($url, $this->graph->getRequestAdapter());
+        $stream = Utils::streamFor(Utils::tryFopen($localPath, 'rb'));
+
+        try {
+            $item = $content->put($stream)->wait();
+        } finally {
+            $stream->close();
+        }
+
+        if (! $item?->getId()) {
+            throw new RuntimeException('OneDrive hat den Upload nicht bestätigt.');
+        }
+
+        return $item->getId();
+    }
+
+    private function childUrl(string $driveId, string $parentId, string $name): string
+    {
+        if ($name === '' || OnedriveFilename::sanitize($name) !== $name || $parentId === '') {
+            throw new InvalidArgumentException('Ungültiger OneDrive-Name oder übergeordneter Ordner.');
+        }
+
+        $base = rtrim($this->graph->getRequestAdapter()->getBaseUrl(), '/');
+        $parent = $parentId === 'root' ? 'root' : 'items/'.rawurlencode($parentId);
+
+        return $base.'/drives/'.rawurlencode($driveId).'/'.$parent.':/'.rawurlencode($name);
+    }
+
+    /**
+     * Direkte Leseberechtigung für genau eine Entra-Objekt-ID oder E-Mail-Adresse.
+     * Gibt die für den späteren Entzug benötigte Permission-ID zurück.
+     */
+    public function invite(string $upn, string $itemId, string $recipient): string
+    {
+        $person = new DriveRecipient;
+        if (Str::isUuid($recipient)) {
+            $person->setObjectId($recipient);
+        } elseif (filter_var($recipient, FILTER_VALIDATE_EMAIL)) {
+            $person->setEmail($recipient);
+        } else {
+            throw new InvalidArgumentException('Ungültiger OneDrive-Empfänger.');
+        }
+
+        $body = new InvitePostRequestBody;
+        $body->setRecipients([$person]);
+        $body->setRoles(['read']);
+        $body->setRequireSignIn(true);
+        $body->setSendInvitation(false);
+
+        $response = $this->graph->drives()->byDriveId($this->driveIdForUser($upn))
+            ->items()->byDriveItemId($itemId)->invite()->post($body)->wait();
+        $permissions = $response?->getValue() ?? [];
+        $permission = $permissions[0] ?? null;
+
+        if (count($permissions) !== 1 || ! $permission?->getId() || $permission->getLink() !== null
+            || $permission->getRoles() !== ['read'] || isset($permission->getAdditionalData()['error'])) {
+            throw new RuntimeException('OneDrive hat die persönliche Leseberechtigung nicht bestätigt.');
+        }
+
+        return $permission->getId();
+    }
+
+    public function revoke(string $upn, string $itemId, string $permissionId): void
+    {
+        $permission = $this->graph->drives()->byDriveId($this->driveIdForUser($upn))
+            ->items()->byDriveItemId($itemId)->permissions()->byPermissionId($permissionId);
+
+        try {
+            $permission->delete()->wait();
+        } catch (ApiException $e) {
+            if ($e->getResponseStatusCode() !== 404) {
+                throw $e;
+            }
+        }
     }
 
     /*
@@ -461,7 +591,7 @@ class OneDriveService implements MsGraphOneDriveServiceInterface
         $driveId = $drive?->getId();
 
         if (! is_string($driveId) || $driveId === '') {
-            throw new \RuntimeException('OneDrive-ID für Benutzer '.$upn.' konnte nicht ermittelt werden.');
+            throw new RuntimeException('OneDrive-ID für Benutzer '.$upn.' konnte nicht ermittelt werden.');
         }
 
         return $driveId;
