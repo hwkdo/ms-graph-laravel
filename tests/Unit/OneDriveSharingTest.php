@@ -72,6 +72,72 @@ it('entzieht genau die gespeicherte Permission und toleriert nur ein bereits ent
     expect(fn () => $drive->revoke('owner@example.org', 'folder', 'p2'))->toThrow(ApiException::class);
 });
 
+it('verknüpft einen Ordner im Stamm von Meine Dateien', function (): void {
+    [$drive, $handler] = fakeSharingDrive(
+        new Response(200, ['Content-Type' => 'application/json'], '{"id":"ziel"}'),
+        new Response(201, ['Content-Type' => 'application/json'], '{"id":"shortcut","name":"3 Titel","remoteItem":{"id":"folder"}}'),
+    );
+
+    $id = $drive->verknuepfen('owner@example.org', 'folder', 'person@example.org', '3 Titel');
+
+    $request = $handler->getLastRequest();
+    expect($id)->toBe('shortcut')
+        ->and($request->getMethod())->toBe('POST')
+        ->and($request->getUri()->getPath())->toEndWith('/drives/ziel/items/root/children')
+        ->and(json_decode((string) $request->getBody(), true, flags: JSON_THROW_ON_ERROR))->toMatchArray([
+            'name' => '3 Titel',
+            'remoteItem' => [
+                'id' => 'folder',
+                'parentReference' => ['driveId' => 'drive'],
+            ],
+        ]);
+});
+
+it('entfernt die Verknüpfung aus Meine Dateien und toleriert eine bereits gelöschte', function (): void {
+    [$drive, $handler] = fakeSharingDrive(
+        new Response(204),
+        new Response(200, ['Content-Type' => 'application/json'], '{"id":"ziel"}'),
+        new Response(404, ['Content-Type' => 'application/json'], '{"error":{"code":"itemNotFound"}}'),
+    );
+
+    $drive->verknuepfungEntfernen('person@example.org', 'shortcut');
+    expect($handler->getLastRequest()->getMethod())->toBe('DELETE')
+        ->and($handler->getLastRequest()->getUri()->getPath())->toEndWith('/drives/drive/items/shortcut');
+
+    $drive->verknuepfungEntfernen('person@example.org', 'shortcut');
+});
+
+it('verschiebt einen Ordner über seine Id in einen anderen Elternordner', function (): void {
+    [$drive, $handler] = fakeSharingDrive(
+        new Response(200, ['Content-Type' => 'application/json'], '{"id":"folder","name":"local-test 3 Titel"}'),
+    );
+
+    $drive->moveItem('owner@example.org', 'folder', 'umgebung', 'local-test 3 Titel');
+
+    $request = $handler->getLastRequest();
+    expect($request->getMethod())->toBe('PATCH')
+        ->and($request->getUri()->getPath())->toEndWith('/drives/drive/items/folder')
+        ->and(json_decode((string) $request->getBody(), true, flags: JSON_THROW_ON_ERROR))->toMatchArray([
+            'name' => 'local-test 3 Titel',
+            'parentReference' => ['id' => 'umgebung'],
+        ]);
+});
+
+it('benennt einen Ordner über seine Id um', function (): void {
+    [$drive, $handler] = fakeSharingDrive(
+        new Response(200, ['Content-Type' => 'application/json'], '{"id":"folder","name":"3 Titel"}'),
+    );
+
+    $drive->renameItem('owner@example.org', 'folder', '3 Titel');
+
+    $request = $handler->getLastRequest();
+    expect($request->getMethod())->toBe('PATCH')
+        ->and($request->getUri()->getPath())->toEndWith('/drives/drive/items/folder')
+        ->and(json_decode((string) $request->getBody(), true, flags: JSON_THROW_ON_ERROR))->toMatchArray([
+            'name' => '3 Titel',
+        ]);
+});
+
 it('verwendet bei paralleler Ordneranlage die bestehende ID und lädt per Item-ID hoch', function (): void {
     $json = ['Content-Type' => 'application/json'];
     [$drive, $handler] = fakeSharingDrive(

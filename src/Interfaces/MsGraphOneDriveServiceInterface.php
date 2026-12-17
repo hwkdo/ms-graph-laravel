@@ -31,9 +31,17 @@ interface MsGraphOneDriveServiceInterface
 
     public function ensureFolder(string $upn, string $name, string $parentId = 'root'): string;
 
+    public function renameItem(string $upn, string $itemId, string $name): void;
+
+    public function moveItem(string $upn, string $itemId, string $parentId, string $name): void;
+
     public function uploadToFolder(string $upn, string $folderId, string $filename, string $localPath): string;
 
     public function invite(string $upn, string $itemId, string $recipient): string;
+
+    public function verknuepfen(string $quelleUpn, string $itemId, string $empfaenger, string $name): string;
+
+    public function verknuepfungEntfernen(string $empfaenger, string $verknuepfungId): void;
 
     public function revoke(string $upn, string $itemId, string $permissionId): void;
 

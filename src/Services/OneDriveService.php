@@ -28,7 +28,9 @@ use Microsoft\Graph\Generated\Models\DriveItem;
 use Microsoft\Graph\Generated\Models\DriveItemCollectionResponse;
 use Microsoft\Graph\Generated\Models\DriveRecipient;
 use Microsoft\Graph\Generated\Models\Folder;
+use Microsoft\Graph\Generated\Models\ItemReference;
 use Microsoft\Graph\Generated\Models\Permission;
+use Microsoft\Graph\Generated\Models\RemoteItem;
 use Microsoft\Graph\GraphServiceClient;
 use Microsoft\Kiota\Abstractions\ApiException;
 use RuntimeException;
@@ -289,6 +291,37 @@ class OneDriveService implements MsGraphOneDriveServiceInterface
         return $item->getId();
     }
 
+    public function renameItem(string $upn, string $itemId, string $name): void
+    {
+        if ($itemId === '' || $name === '' || OnedriveFilename::sanitize($name) !== $name) {
+            throw new InvalidArgumentException('Ungültiger OneDrive-Name oder Ordner.');
+        }
+
+        $item = new DriveItem;
+        $item->setName($name);
+        $this->graph->drives()->byDriveId($this->driveIdForUser($upn))
+            ->items()->byDriveItemId($itemId)
+            ->patch($item)
+            ->wait();
+    }
+
+    public function moveItem(string $upn, string $itemId, string $parentId, string $name): void
+    {
+        if ($itemId === '' || $parentId === '' || $name === '' || OnedriveFilename::sanitize($name) !== $name) {
+            throw new InvalidArgumentException('Ungültiger OneDrive-Name oder Ordner.');
+        }
+
+        $parent = new ItemReference;
+        $parent->setId($parentId);
+        $item = new DriveItem;
+        $item->setName($name);
+        $item->setParentReference($parent);
+        $this->graph->drives()->byDriveId($this->driveIdForUser($upn))
+            ->items()->byDriveItemId($itemId)
+            ->patch($item)
+            ->wait();
+    }
+
     public function uploadToFolder(string $upn, string $folderId, string $filename, string $localPath): string
     {
         $url = $this->childUrl($this->driveIdForUser($upn), $folderId, $filename).':/content';
@@ -306,6 +339,20 @@ class OneDriveService implements MsGraphOneDriveServiceInterface
         }
 
         return $item->getId();
+    }
+
+    private function vorhandeneVerknuepfung(string $driveId, string $name, string $itemId): DriveItem
+    {
+        $lookup = new DriveItemItemRequestBuilder(
+            $this->childUrl($driveId, 'root', $name),
+            $this->graph->getRequestAdapter(),
+        );
+        $item = $lookup->get()->wait();
+        if (! $item?->getId() || $item->getRemoteItem()?->getId() !== $itemId) {
+            throw new RuntimeException('OneDrive hat die Verknüpfung in „Meine Dateien“ nicht bestätigt.');
+        }
+
+        return $item;
     }
 
     private function childUrl(string $driveId, string $parentId, string $name): string
@@ -352,6 +399,63 @@ class OneDriveService implements MsGraphOneDriveServiceInterface
         }
 
         return $permission->getId();
+    }
+
+    /**
+     * Legt die „Verknüpfung mit meinen Dateien“ im Stammverzeichnis des Empfängers an.
+     * Der OneDrive-Client übernimmt sie auf den PC. Der Modus bleibt „verfügbar, wenn online“.
+     */
+    public function verknuepfen(string $quelleUpn, string $itemId, string $empfaenger, string $name): string
+    {
+        if ($itemId === '' || $empfaenger === '' || $name === '' || OnedriveFilename::sanitize($name) !== $name || $name === 'upload') {
+            throw new InvalidArgumentException('Ungültige OneDrive-Verknüpfung.');
+        }
+
+        $quelleDrive = $this->driveIdForUser($quelleUpn);
+        $zielDrive = $this->driveIdForUser($empfaenger);
+        $herkunft = new ItemReference;
+        $herkunft->setDriveId($quelleDrive);
+        $remote = new RemoteItem;
+        $remote->setId($itemId);
+        $remote->setParentReference($herkunft);
+        $item = new DriveItem;
+        $item->setName($name);
+        $item->setRemoteItem($remote);
+        $item->setAdditionalData(['@microsoft.graph.conflictBehavior' => 'fail']);
+
+        try {
+            $angelegt = $this->graph->drives()->byDriveId($zielDrive)
+                ->items()->byDriveItemId('root')->children()->post($item)->wait();
+        } catch (ApiException $e) {
+            if ($e->getResponseStatusCode() !== 409) {
+                throw $e;
+            }
+
+            $angelegt = $this->vorhandeneVerknuepfung($zielDrive, $name, $itemId);
+        }
+
+        $id = $angelegt?->getId();
+        $ziel = $angelegt?->getRemoteItem()?->getId();
+        if (! is_string($id) || $id === '' || ($ziel !== null && $ziel !== $itemId)) {
+            throw new RuntimeException('OneDrive hat die Verknüpfung in „Meine Dateien“ nicht bestätigt.');
+        }
+
+        return $id;
+    }
+
+    public function verknuepfungEntfernen(string $empfaenger, string $verknuepfungId): void
+    {
+        if ($empfaenger === '' || $verknuepfungId === '') {
+            throw new InvalidArgumentException('Ungültige OneDrive-Verknüpfung.');
+        }
+
+        try {
+            $this->deleteItemById($this->driveIdForUser($empfaenger), $verknuepfungId);
+        } catch (ApiException $e) {
+            if ($e->getResponseStatusCode() !== 404) {
+                throw $e;
+            }
+        }
     }
 
     public function revoke(string $upn, string $itemId, string $permissionId): void
